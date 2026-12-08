@@ -56,6 +56,8 @@ TESTAPP_SIM_SOURCE_FILES := \
 uSERVICE_VERSION_STR ?= 0.1.0
 CPU_MEM_RANGES_NEEDS_EXP_ROUNDING ?= 1
 uSERVICE_GCC_LD_PATH ?= $(uSERVICE_PACKAGE_PATH)/Toolchain/$(TOOLCHAIN)/microservice_template.ld
+# CPU package hook - collects CPU-toolchain specific rules (e.g. toolchain.sh postbuild).
+uSERVICE_TOOLCHAIN_SH ?= $(uSERVICE_PACKAGE_PATH)/Toolchain/$(TOOLCHAIN)/toolchain.sh
 
 #***************************************************************************
 # Build Objects
@@ -91,8 +93,71 @@ endif
 
 LD_FLAGS := \
 	$(CPU_LDFLAGS) \
-	$(uSERVICE_LDFLAGS) \
-	-Wl,-defsym=MICROSERVICE_MAINSTACK_SIZE=$(uSERVICE_MAINSTACK_SIZE) \
+	$(uSERVICE_LDFLAGS)
+
+# First link reserves this stack so the image links before the depth is known.
+# The depth itself comes from the compiler call graph, not from this size.
+STACK_PROBE_SIZE := 65536
+STACK_DIR := $(OUTPUT_PATH)/stack
+# Simulator only. The test application calculates its own stack.
+CONFIG_STACK_SIZE := $(if $(uSERVICE_MAINSTACK_SIZE),$(uSERVICE_MAINSTACK_SIZE),$(STACK_PROBE_SIZE))
+STACK_TESTAPP_DIR := $(OUTPUT_PATH)/stack-testapp
+MS_LINK_LIBS := -L"$(uSERVICE_PACKAGE_PATH)" -lMSRuntime_GCC
+TESTAPP_LINK_LIBS := -L"$(OUTPUT_USERLIB_PATH)" -l$(USERLIB_LINKER_NAME) $(MS_LINK_LIBS) -Wl,--no-whole-archive
+
+# $(1) measurement directory
+# $(2) sources that are linked
+# $(3) sources measured only (already provided by a library)
+# $(4) assembly files
+# $(5) config stack size, empty when unset
+# $(6) libraries after -T
+# $(7) elf path
+# $(8) file that stores the chosen size, empty to skip
+define link_with_stack
+	mkdir -p $(1); \
+	set -e; \
+	idx=0; \
+	objs=; \
+	for src in $(2); do \
+		idx=$$((idx + 1)); \
+		obj=$(1)/$$idx.o; \
+		$(CC) $(CFLAGS) $(INCLUDE_DIRS) -fstack-usage -fcallgraph-info=su -c $$src -o $$obj; \
+		objs="$$objs $$obj"; \
+	done; \
+	for src in $(3); do \
+		idx=$$((idx + 1)); \
+		$(CC) $(CFLAGS) $(INCLUDE_DIRS) -fstack-usage -fcallgraph-info=su -c $$src -o $(1)/$$idx.o; \
+	done; \
+	$(CC) $(CFLAGS) $$objs $(4) $(LD_FLAGS) -Wl,-defsym=MICROSERVICE_MAINSTACK_SIZE=$(STACK_PROBE_SIZE) -T $(uSERVICE_GCC_LD_PATH) $(6) -o $(1)/probe.elf; \
+	DEPTH=$$(python Environment/Toolchain/GCC/stackdepth.py $(1)/*.ci); \
+	if [ "$$DEPTH" = "UNBOUNDED" ] || [ "$$DEPTH" = "FAIL" ] || [ -z "$$DEPTH" ]; then \
+		echo -e "$(PRINT_WARNING) Stack depth could not be calculated, using $(STACK_PROBE_SIZE)$(PRINT_RESET)"; \
+		FINAL=$(STACK_PROBE_SIZE); \
+		if [ -n "$(5)" ]; then \
+			USER_STACK=$$(( $(5) )); \
+			if [ $$USER_STACK -gt $$FINAL ]; then \
+				FINAL=$$USER_STACK; \
+			fi; \
+		fi; \
+	else \
+		ROUNDED=$$(( ($$DEPTH + 511) / 256 * 256 )); \
+		if [ $$ROUNDED -eq 0 ]; then ROUNDED=256; fi; \
+		FINAL=$$ROUNDED; \
+		if [ -n "$(5)" ]; then \
+			USER_STACK=$$(( $(5) )); \
+			if [ $$USER_STACK -gt $$ROUNDED ]; then \
+				FINAL=$$USER_STACK; \
+				echo "    Stack Size ($$USER_STACK) overwritten by the config. (Calculated : $$ROUNDED)"; \
+			elif [ $$USER_STACK -lt $$ROUNDED ]; then \
+				echo -e "$(PRINT_WARNING) User Stack Size is less than the estimated stack$(PRINT_RESET)"; \
+			fi; \
+		fi; \
+	fi; \
+	echo "    Main Stack Size : $$FINAL"; \
+	if [ -n "$(8)" ]; then echo $$FINAL > "$(8)"; fi; \
+	$(CC) $(CFLAGS) $$objs $(4) $(LD_FLAGS) -Wl,-defsym=MICROSERVICE_MAINSTACK_SIZE=$$FINAL -T $(uSERVICE_GCC_LD_PATH) $(6) -Xlinker -Map=$(7).map -o $(7); \
+	"$(uSERVICE_TOOLCHAIN_SH)" postbuild "$(7)"
+endef
 
 SOURCE_FILES_USERLIB := \
 	Source/UserLib/UserLib.c
@@ -115,8 +180,8 @@ $(uSERVICE_UID).elf: output
 	@echo -e "\nBuilding" $(uSERVICE_NAME) "Microservice..."
 	@echo -e "---------------------------------------------"
 	
-### Build The Microservice
-	@$(CC) $(CFLAGS) $(SOURCE_FILES) $(ASM_FILES) $(INCLUDE_DIRS) $(LD_FLAGS) -T $(uSERVICE_GCC_LD_PATH) -L"$(uSERVICE_PACKAGE_PATH)" -lMSRuntime_GCC -Xlinker -Map=$(OUTPUT_PATH)/$@.map -o $(OUTPUT_PATH)/$@
+	@$(call link_with_stack,$(STACK_DIR),$(SOURCE_FILES),,$(ASM_FILES),$(uSERVICE_MAINSTACK_SIZE),$(MS_LINK_LIBS),$(OUTPUT_PATH)/$@,$(OUTPUT_PATH)/stack.size)
+	@echo -e "---------------------------------------------"
 	@$(SZ) $(OUTPUT_PATH)/$@
 	@echo -e "\n$(PRINT_OK)Build Completed...$(PRINT_RESET)"
 
@@ -132,7 +197,8 @@ $(uSERVICE_UID).elf: output
 	@rm -rf $(MICROSERVICE_ATTRIBUTES_PATH)
 	@echo -e "{\n\t\"Name\":\"$(uSERVICE_NAME)\",\n\t\"UID\":\"$(uSERVICE_UID)\",\n\t\"Version\":\"$(uSERVICE_VERSION_STR)\"," > $(MICROSERVICE_ATTRIBUTES_PATH)
 
-	@CODE_SIZE=$$($(SZ) $(OUTPUT_PATH)/$@ | tail -n1 | awk '{print $$1 + $$2 + 256}'); \
+	@STACK_SIZE=$$(cat $(OUTPUT_PATH)/stack.size); \
+	CODE_SIZE=$$($(SZ) $(OUTPUT_PATH)/$@ | tail -n1 | awk '{print $$1 + $$2 + 256}'); \
 	RAM_SIZE=$$($(SZ) $(OUTPUT_PATH)/$@ | tail -n1 | awk '{print $$2 + $$3}'); \
 	if [ "$(CPU_MEM_RANGES_NEEDS_EXP_ROUNDING)" = "1" ]; then \
 		CODE_CAP=1; while [ $$CODE_CAP -lt $$CODE_SIZE ]; do CODE_CAP=$$(($$CODE_CAP * 2)); done; \
@@ -141,8 +207,11 @@ $(uSERVICE_UID).elf: output
 		CODE_CAP=$$(( ( ($$CODE_SIZE + 31) / 32 ) * 32 )); \
 		RAM_CAP=$$(( ( ($$RAM_SIZE + 31) / 32 ) * 32 )); \
 	fi; \
+	echo -e "\t\"CodeSize\": $$CODE_SIZE," >> $(MICROSERVICE_ATTRIBUTES_PATH); \
+	echo -e "\t\"RAMSize\": $$RAM_SIZE," >> $(MICROSERVICE_ATTRIBUTES_PATH); \
 	echo -e "\t\"CodeCapacity\": $$CODE_CAP," >> $(MICROSERVICE_ATTRIBUTES_PATH); \
-	echo -e "\t\"RAMCapacity\": $$RAM_CAP" >> $(MICROSERVICE_ATTRIBUTES_PATH); \
+	echo -e "\t\"RAMCapacity\": $$RAM_CAP," >> $(MICROSERVICE_ATTRIBUTES_PATH); \
+	echo -e "\t\"StackSize\": $$STACK_SIZE" >> $(MICROSERVICE_ATTRIBUTES_PATH); \
 	echo -e "}" >> $(MICROSERVICE_ATTRIBUTES_PATH)
 
 $(USERLIB_NAME): output_userlib
@@ -189,10 +258,10 @@ TESTAPP_SOURCE_FILES := \
 	Environment/Simulator/Windows/UserAppSimulator/UserAppSimulator/main.c
 
 testapp: output_msstorepackage all $(uSERVICE_UID)_VendorImage.elf
-$(uSERVICE_UID)_VendorImage.elf: output
+$(uSERVICE_UID)_VendorImage.elf: output $(USERLIB_NAME)
 	@echo -e "\nBuilding" $(uSERVICE_NAME) " Test Application..."
-### Build The Test App
-	@$(CC) $(CFLAGS) $(TESTAPP_SOURCE_FILES) $(TESTAPP_ASM_FILES) $(INCLUDE_DIRS) $(LD_FLAGS) -T $(uSERVICE_GCC_LD_PATH) -L"$(OUTPUT_USERLIB_PATH)" -l$(USERLIB_LINKER_NAME) -L"$(uSERVICE_PACKAGE_PATH)" -lMSRuntime_GCC  -Wl,--no-whole-archive -Xlinker -Map=$(OUTPUT_PATH)/$@.map -o $(OUTPUT_PATH)/$@
+	@echo -e "---------------------------------------------"
+	@$(call link_with_stack,$(STACK_TESTAPP_DIR),$(TESTAPP_SOURCE_FILES),$(SOURCE_FILES_USERLIB),$(TESTAPP_ASM_FILES),$(uSERVICE_TESTAPP_MAINSTACK_SIZE),$(TESTAPP_LINK_LIBS),$(OUTPUT_PATH)/$@,)
 	@echo -e "---------------------------------------------"
 	@$(SZ) $(OUTPUT_PATH)/$@
 	@$(OD) -D $(OUTPUT_PATH)/$@ > $(OUTPUT_IMAGE_DETAILS)/$(patsubst %.elf,%.objdump,$@)
@@ -233,12 +302,14 @@ simulator: output userlib simulator_ms simulator_testapp simulator_run
 simulator_ms: output
 	@mkdir -p $(SIM_LOG_PATH)
 	@$(CC) $(CFLAGS) $(SIM_CFLAGS) -DSIM_EXEC_INDEX=0 -DSIM_CPUCORE_NAME=\"x86\" \
-		$(SOURCE_FILES) $(SIM_SOURCE_FILES) $(INCLUDE_DIRS) $(LD_FLAGS) $(SIM_LD_FLAGS) \
+		$(SOURCE_FILES) $(SIM_SOURCE_FILES) $(INCLUDE_DIRS) $(LD_FLAGS) \
+		-Wl,-defsym=MICROSERVICE_MAINSTACK_SIZE=$(CONFIG_STACK_SIZE) $(SIM_LD_FLAGS) \
 		-o $(OUTPUT_PATH)/$(uSERVICE_UID)_sim
 
 simulator_testapp: output userlib
 	@$(CC) $(CFLAGS) $(SIM_CFLAGS) -DSIM_EXEC_INDEX=1 -DSIM_CPUCORE_NAME=\"x86\" \
-		$(TESTAPP_SIM_SOURCE_FILES) $(INCLUDE_DIRS) $(LD_FLAGS) $(SIM_LD_FLAGS) \
+		$(TESTAPP_SIM_SOURCE_FILES) $(INCLUDE_DIRS) $(LD_FLAGS) \
+		-Wl,-defsym=MICROSERVICE_MAINSTACK_SIZE=$(CONFIG_STACK_SIZE) $(SIM_LD_FLAGS) \
 		-L$(OUTPUT_USERLIB_PATH) -l$(USERLIB_LINKER_NAME) \
 		-o $(OUTPUT_PATH)/$(uSERVICE_UID)_TestApp_sim
 
